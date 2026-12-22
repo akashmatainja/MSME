@@ -11,6 +11,8 @@ export interface TrendSeries {
   key: string;
   name: string;
   unit?: string;
+  /** Line colour; defaults to the palette colour for its position. */
+  color?: string;
 }
 
 export type TrendPoint = { ts: string } & Record<string, number | string>;
@@ -31,11 +33,11 @@ const TICK_STEPS = [
   1 * HOUR, 2 * HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, 1 * DAY, 2 * DAY,
 ];
 
-/** Round, local-time-aligned ticks (about 6) across [from, to]. */
-function timeTicks(from: number, to: number): number[] {
+/** Round, local-time-aligned ticks across [from, to]: every `fixedStep` ms, or about 6. */
+function timeTicks(from: number, to: number, fixedStep?: number): number[] {
   const span = to - from;
   if (!(span > 0)) return [from];
-  const step = TICK_STEPS.find((s) => span / s <= 6) ?? 7 * DAY;
+  const step = fixedStep ?? TICK_STEPS.find((s) => span / s <= 6) ?? 7 * DAY;
   const tz = new Date(from).getTimezoneOffset() * MIN; // local = utc - tz
   const ticks: number[] = [];
   for (let local = Math.ceil((from - tz) / step) * step; local + tz <= to; local += step) ticks.push(local + tz);
@@ -53,6 +55,24 @@ function formatTick(t: number, span: number, range?: Range) {
 function fmt(v: number) {
   const a = Math.abs(v);
   return v.toLocaleString(undefined, { maximumFractionDigits: a >= 100 ? 0 : a >= 10 ? 1 : 2 });
+}
+
+/** Round, evenly spaced y-axis ticks (about 5) that cover [lo, hi]. */
+function valueTicks(lo: number, hi: number): { ticks: number[]; digits: number } {
+  if (hi === lo) {
+    const pad = Math.abs(hi) * 0.1 || 1;
+    lo = lo >= 0 ? Math.max(0, lo - pad) : lo - pad;
+    hi += pad;
+  }
+  const raw = (hi - lo) / 5;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const step = ([1, 2, 5].find((m) => m * mag >= raw * 0.999) ?? 10) * mag;
+  const digits = Math.min(10, Math.max(0, -Math.floor(Math.log10(step) + 1e-9)));
+  const first = Math.floor(lo / step + 1e-9);
+  const last = Math.ceil(hi / step - 1e-9);
+  const ticks: number[] = [];
+  for (let i = first; i <= last; i++) ticks.push(Number((i * step).toFixed(digits)));
+  return { ticks, digits };
 }
 
 /* Pulsing marker drawn at the peak of the primary series. */
@@ -85,6 +105,7 @@ export default function TrendChart({
   emptyText = "No data in the selected range",
   domain,
   onZoom,
+  tickStep,
 }: {
   data: TrendPoint[];
   series: TrendSeries[];
@@ -99,6 +120,8 @@ export default function TrendChart({
   domain?: [number, number];
   /** When set, dragging across the chart selects a time span to zoom into. */
   onZoom?: (from: number, to: number) => void;
+  /** Label the time axis every `tickStep` ms (all labels shown, tilted) instead of ~6 round ticks. */
+  tickStep?: number;
 }) {
   const p = useChartPalette();
   const gid = useId().replace(/:/g, "");
@@ -115,7 +138,7 @@ export default function TrendChart({
   );
   const xDomain: [number, number] = domain ?? [rows[0]?.t ?? 0, rows[rows.length - 1]?.t ?? 0];
   const span = xDomain[1] - xDomain[0];
-  const ticks = useMemo(() => timeTicks(xDomain[0], xDomain[1]), [xDomain[0], xDomain[1]]); // eslint-disable-line react-hooks/exhaustive-deps
+  const ticks = useMemo(() => timeTicks(xDomain[0], xDomain[1], tickStep), [xDomain[0], xDomain[1], tickStep]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const finishDrag = () => {
     if (onZoom && dragFrom !== null && dragTo !== null && Math.abs(dragTo - dragFrom) >= 5 * SEC) {
@@ -125,8 +148,8 @@ export default function TrendChart({
     setDragTo(null);
   };
 
-  // Series whose unit differs from the primary go on a second (right) axis,
-  // so e.g. kW and A don't flatten each other.
+  // With mixed units a right axis is shown too. It repeats the left axis' scale,
+  // so a line's height reads the same value on both sides.
   const onRight = (s: TrendSeries, i: number) => i > 0 && !!primary && (s.unit || "") !== (primary.unit || "");
   const hasRight = series.some(onRight);
 
@@ -134,27 +157,33 @@ export default function TrendChart({
     if (!primary || !showPeak) return null;
     let best: { t: number; v: number } | null = null;
     for (const d of rows) {
+      if (d.t < xDomain[0] || d.t > xDomain[1]) continue; // off-screen edge point
       const v = d[primary.key];
       if (typeof v === "number" && (!best || v > best.v)) best = { t: d.t, v };
     }
     return best;
-  }, [rows, primary, showPeak]);
+  }, [rows, primary, showPeak, xDomain[0], xDomain[1]]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Left-axis domain that always keeps the threshold line in view.
-  const leftDomain = useMemo<[number, number] | undefined>(() => {
-    if (!primary) return undefined;
-    const leftKeys = series.filter((s, i) => !onRight(s, i)).map((s) => s.key);
+  // One value scale for both axes, covering every series and the threshold line.
+  const yScale = useMemo(() => {
     let lo = Infinity, hi = -Infinity;
-    for (const d of data) for (const k of leftKeys) {
-      const v = d[k];
-      if (typeof v === "number") { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    for (const d of data) for (const s of series) {
+      const v = d[s.key];
+      if (typeof v === "number" && Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
     }
     if (threshold) { lo = Math.min(lo, threshold.value); hi = Math.max(hi, threshold.value); }
-    if (!Number.isFinite(lo)) return undefined;
-    const pad = (hi - lo) * 0.12 || Math.abs(hi) * 0.1 || 1;
-    return [Math.max(lo >= 0 ? 0 : -Infinity, lo - pad), hi + pad];
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return Number.isFinite(lo) ? valueTicks(lo, hi) : null;
   }, [data, series, threshold]);
+  const yAxisProps = {
+    domain: (yScale ? [yScale.ticks[0], yScale.ticks[yScale.ticks.length - 1]] : ["auto", "auto"]) as [number, number] | ["auto", "auto"],
+    ticks: yScale?.ticks,
+    interval: 0 as const,
+    tick: { fontSize: 14, fill: p.axis, fontWeight: 700 },
+    tickFormatter: (v: number) => v.toLocaleString(undefined, { maximumFractionDigits: yScale?.digits ?? 2 }),
+    axisLine: false,
+    tickLine: false,
+    allowDataOverflow: true,
+  };
 
   if (loading) {
     return <div className="skeleton w-full" style={{ height }} />;
@@ -171,7 +200,9 @@ export default function TrendChart({
 
   const thresholdColor = threshold?.kind === "reference" ? p.reference : p.threshold;
 
-  const showDots = rows.length <= 40;
+  // Dots only for sparse data: few points, and not 1-second live readings
+  // (any two neighbouring points under 5 s apart hides them).
+  const showDots = rows.length <= 40 && rows.every((d, i) => i === 0 || d.t - rows[i - 1].t >= 5000);
   type ChartMouse = { activeLabel?: string | number } | null;
   const labelOf = (e: ChartMouse) => (e && e.activeLabel != null ? Number(e.activeLabel) : null);
 
@@ -190,8 +221,8 @@ export default function TrendChart({
             <defs>
               {series.map((s, i) => (
                 <linearGradient key={s.key} id={`${gid}-fill-${i}`} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor={seriesColor(p, i)} stopOpacity={i === 0 ? 0.22 : 0.08} />
-                  <stop offset="100%" stopColor={seriesColor(p, i)} stopOpacity={0} />
+                  <stop offset="0%" stopColor={s.color ?? seriesColor(p, i)} stopOpacity={i === 0 ? 0.22 : 0.08} />
+                  <stop offset="100%" stopColor={s.color ?? seriesColor(p, i)} stopOpacity={0} />
                 </linearGradient>
               ))}
             </defs>
@@ -205,33 +236,16 @@ export default function TrendChart({
               ticks={ticks}
               allowDataOverflow
               tickFormatter={(v: number) => formatTick(v, span, range)}
-              tick={{ fontSize: 14, fill: p.axis, fontWeight: 700 }}
+              tick={tickStep
+                ? { fontSize: 12, fill: p.axis, fontWeight: 700, textAnchor: "end" }
+                : { fontSize: 14, fill: p.axis, fontWeight: 700 }}
+              {...(tickStep ? { angle: -45, interval: 0, height: 64 } : { minTickGap: 32 })}
               axisLine={{ stroke: p.grid }}
               tickLine={false}
-              minTickGap={32}
               dy={6}
             />
-            <YAxis
-              yAxisId="left"
-              domain={leftDomain ?? ["auto", "auto"]}
-              tick={{ fontSize: 14, fill: p.axis, fontWeight: 700 }}
-              tickFormatter={(v: number) => fmt(v)}
-              axisLine={false}
-              tickLine={false}
-              width={52}
-              allowDataOverflow
-            />
-            {hasRight && (
-              <YAxis
-                yAxisId="right"
-                orientation="right"
-                tick={{ fontSize: 14, fill: p.axis, fontWeight: 700 }}
-                tickFormatter={(v: number) => fmt(v)}
-                axisLine={false}
-                tickLine={false}
-                width={48}
-              />
-            )}
+            <YAxis yAxisId="left" width={52} {...yAxisProps} />
+            {hasRight && <YAxis yAxisId="right" orientation="right" width={48} {...yAxisProps} />}
 
             <Tooltip
               cursor={{ stroke: p.axis, strokeDasharray: "3 3", strokeWidth: 1 }}
@@ -273,15 +287,16 @@ export default function TrendChart({
                 strokeDasharray="4 4"
                 strokeWidth={1.5}
                 ifOverflow="extendDomain"
-                label={{ value: threshold.label, position: "right", fill: thresholdColor, fontSize: 14, fontWeight: 700 }}
+                label={{ value: threshold.label, position: hasRight ? "insideBottomRight" : "right", fill: thresholdColor, fontSize: 14, fontWeight: 700 }}
               />
             )}
 
             {series.map((s, i) => {
-              const color = seriesColor(p, i);
+              const color = s.color ?? seriesColor(p, i);
               const common = {
                 yAxisId: onRight(s, i) ? "right" : "left",
-                type: "monotone" as const,
+                // Straight segments: curves would invent values between sparse samples.
+                type: "linear" as const,
                 dataKey: s.key,
                 name: s.name,
                 stroke: color,
@@ -330,7 +345,7 @@ export default function TrendChart({
       <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-1 mt-2 text-xs text-muted-foreground">
         {series.map((s, i) => (
           <span key={s.key} className="inline-flex items-center gap-2 font-medium">
-            <span className="w-4 h-[3px] rounded-full" style={{ background: seriesColor(p, i) }} />
+            <span className="w-4 h-[3px] rounded-full" style={{ background: s.color ?? seriesColor(p, i) }} />
             {s.name}{s.unit ? ` (${s.unit})` : ""}
           </span>
         ))}

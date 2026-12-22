@@ -103,10 +103,10 @@ export default function HealthHistoryChart({
             }}
           />
           {bucket === "day" && (
-            <Line type="monotone" dataKey="min_score" stroke={p.threshold} strokeDasharray="4 4" strokeWidth={1.5} dot={false} isAnimationActive={false} />
+            <Line type="linear" dataKey="min_score" stroke={p.threshold} strokeDasharray="4 4" strokeWidth={1.5} dot={false} isAnimationActive={false} />
           )}
           <Area
-            type="monotone"
+            type="linear"
             dataKey="score"
             stroke={p.series[0]}
             strokeWidth={2.25}

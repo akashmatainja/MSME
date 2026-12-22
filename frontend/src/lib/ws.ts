@@ -8,7 +8,8 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
  */
 export function wsBaseUrl(): string {
   const explicit = process.env.NEXT_PUBLIC_WS_URL;
-  if (explicit) return explicit.replace(/\/+$/, "");
+  // Callers append "/ws", so accept a value that already ends in it.
+  if (explicit) return explicit.replace(/\/+$/, "").replace(/\/ws$/, "");
 
   const u = new URL(API_URL);
   u.protocol = u.protocol === "https:" ? "wss:" : "ws:";

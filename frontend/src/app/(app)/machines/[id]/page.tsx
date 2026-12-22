@@ -71,7 +71,7 @@ export default function MachineDetailPage() {
 
   // Charts state
   const [dateRange, setDateRange] = useState<DateRange>("15m");
-  const [selectedMetrics, setSelectedMetrics] = useState<Record<string, string[]>>({});
+  const [selectedMetrics, setSelectedMetrics] = useState<Record<string, string>>({});
   const [statsLoading, setStatsLoading] = useState(false);
 
   // Live OPC UA data via global store
@@ -91,13 +91,6 @@ export default function MachineDetailPage() {
         setAssignedUsers(usersData);
         setAssignedModules(modulesData);
         
-        // Initialize selected metrics for all modules
-        const initialSelectedMetrics: Record<string, string[]> = {};
-        modulesData.forEach((module) => {
-          const metricCodes = module.metrics?.map(m => m.code) || [];
-          initialSelectedMetrics[module.id] = metricCodes;
-        });
-        setSelectedMetrics(initialSelectedMetrics);
       } catch (error) {
         console.error("Failed to load machine data:", error);
         toast.error("Failed to load machine data");
@@ -827,8 +820,12 @@ export default function MachineDetailPage() {
         ) : (
           assignedModules.map((module: Module) => {
             const chartData = moduleChartDataMap[module.id] || [];
-            const selected = selectedMetrics[module.id] ?? module.metrics?.map((m) => m.code) ?? [];
-            const series = moduleSeries(module, selected);
+            // One metric at a time, in the same colour as its KPI tile.
+            const allSeries = moduleSeries(module, module.metrics?.map((m) => m.code) ?? []);
+            const shown = allSeries.find((s) => s.key === selectedMetrics[module.id]) ?? allSeries[0];
+            const series = shown
+              ? [{ ...shown, color: seriesColor(palette, module.metrics?.findIndex((m) => m.code === shown.key) ?? 0) }]
+              : [];
             const threshold = chartThreshold(machine, series[0], chartData, module.metrics?.find((m) => m.code === series[0]?.key));
             const useLiveHere = isLive && dateRange === "15m";
 
@@ -881,28 +878,24 @@ export default function MachineDetailPage() {
                 <div className="glass-card p-5">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
                     <h3 className="section-title">
-                      {series.slice(0, 2).map((s) => s.name).join(" & ") || "Trend"}
-                      {series.length > 2 ? ` +${series.length - 2}` : ""}
+                      {series[0]?.name ?? "Trend"}
                     </h3>
                     {(module.metrics?.length ?? 0) > 1 && (
                       <div className="flex flex-wrap gap-1.5">
-                        {module.metrics!.map((metric) => {
-                          const on = selected.includes(metric.code);
-                          const idx = series.findIndex((s) => s.key === metric.code);
+                        {module.metrics!.map((metric, idx) => {
+                          const on = shown?.key === metric.code;
                           return (
                             <button
                               key={metric.id}
-                              onClick={() => setSelectedMetrics((prev) => ({
-                                ...prev,
-                                [module.id]: on ? selected.filter((c) => c !== metric.code) : [...selected, metric.code],
-                              }))}
+                              onClick={() => setSelectedMetrics((prev) => ({ ...prev, [module.id]: metric.code }))}
+                              aria-pressed={on}
                               className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold border transition-all ${
                                 on ? "bg-card border-border text-foreground" : "border-transparent text-muted-foreground/70 hover:text-foreground"
                               }`}
                             >
                               <span
                                 className="w-2 h-2 rounded-full"
-                                style={{ background: on && idx >= 0 ? seriesColor(palette, idx) : "rgb(var(--muted-foreground) / 0.4)" }}
+                                style={{ background: on ? seriesColor(palette, idx) : "rgb(var(--muted-foreground) / 0.4)" }}
                               />
                               {metric.name}
                             </button>

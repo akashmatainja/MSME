@@ -111,7 +111,7 @@ export function chartThreshold(
     if (isNum(primaryMetric.crit_min)) return { value: primaryMetric.crit_min, label: "min limit", kind: "limit" };
     if (isNum(primaryMetric.warn_min)) return { value: primaryMetric.warn_min, label: "min warning", kind: "limit" };
   }
-  const isPower = /power/i.test(primary.key) || primary.unit?.toLowerCase() === "kw";
+  const isPower = (/power/i.test(primary.key) && !/factor/i.test(primary.key)) || primary.unit?.toLowerCase() === "kw";
   if (isPower && machine?.rated_power && machine.rated_power > 0) {
     return { value: machine.rated_power, label: "rated", kind: "limit" };
   }

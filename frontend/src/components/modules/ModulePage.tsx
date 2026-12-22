@@ -45,8 +45,15 @@ const SCALES = [
 const MIN_SPAN = 10 * SEC;
 const MAX_SPAN = 30 * MIN;
 
-/** What the trend chart shows: a window of `span` ms ending at `end` (null = now, follows live data). */
-type View = { span: number; end: number | null };
+/**
+ * What the trend chart shows: a window of `span` ms ending at `end` (null = now, follows live data).
+ * `liveOnly` ("1s" button) plots only the 1-second WebSocket readings, without the
+ * coarser stored samples. Any other view change drops it.
+ */
+type View = { span: number; end: number | null; liveOnly?: boolean };
+const LIVE_ONLY_LABEL = "1s";
+/** 1s view: 20 s window so a time label fits under every second. */
+const LIVE_ONLY_SPAN = 20 * SEC;
 
 function spanText(ms: number) {
   if (ms >= DAY) return `${+(ms / DAY).toFixed(1)} d`;
@@ -89,7 +96,7 @@ export default function ModulePage({ slug }: { slug: ModuleSlug }) {
   const [stats, setStats] = useState<MachineStat[]>([]);
   const [statsLoading, setStatsLoading] = useState(false);
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
-  const [selected, setSelected] = useState<string[] | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
   const [historyDays, setHistoryDays] = useState<"7" | "30" | "90">("7");
 
   const machines = useMemo(() => acc?.machines ?? [], [acc]);
@@ -175,15 +182,25 @@ export default function ModulePage({ slug }: { slug: ModuleSlug }) {
     document.getElementById("module-trend")?.scrollIntoView({ behavior: "smooth", block: "center" });
   }, [showWindow]);
   const metrics = useMemo(() => mod?.metrics ?? [], [mod]);
-  const sel = selected ?? metrics.map((m) => m.code);
 
   const chartData = useMemo(
     () => (mod && machine
-      ? buildModuleChartData(mod, machine.id, { live: useLive, liveSeries: timeSeries[machine.id], stats, window: [windowStart, windowEnd] })
+      ? buildModuleChartData(mod, machine.id, {
+          live: useLive,
+          liveSeries: timeSeries[machine.id],
+          stats: view.liveOnly ? [] : stats,
+          window: [windowStart, windowEnd],
+        })
       : []),
-    [mod, machine, useLive, timeSeries, stats, windowStart, windowEnd]
+    [mod, machine, useLive, timeSeries, stats, windowStart, windowEnd, view.liveOnly]
   );
-  const series = useMemo(() => (mod ? moduleSeries(mod, sel, def.primaryPrefer) : []), [mod, sel, def]); // eslint-disable-line react-hooks/exhaustive-deps
+  const allSeries = useMemo(() => (mod ? moduleSeries(mod, metrics.map((m) => m.code), def.primaryPrefer) : []), [mod, metrics, def]);
+  // The trend chart shows one metric at a time (units and ranges differ too much to
+  // share a scale), in the same colour as its KPI tile. Starts on the primary metric.
+  const series = useMemo(() => {
+    const s = allSeries.find((x) => x.key === selected) ?? allSeries[0];
+    return s ? [{ ...s, color: seriesColor(palette, metrics.findIndex((m) => m.code === s.key)) }] : [];
+  }, [allSeries, selected, metrics, palette]);
   const leadMetric = metrics.find((m) => m.code === series[0]?.key);
   const threshold = useMemo(() => chartThreshold(machine, series[0], chartData, leadMetric), [machine, series, chartData, leadMetric]);
 
@@ -302,9 +319,16 @@ export default function ModulePage({ slug }: { slug: ModuleSlug }) {
             />
           )}
           <RangePills
-            value={scale?.label ?? "custom"}
-            options={SCALES.map((s) => ({ label: s.label, value: s.label as string }))}
-            onChange={(label) => zoomTo(SCALES.find((s) => s.label === label)!.ms)}
+            value={view.liveOnly ? LIVE_ONLY_LABEL : scale?.label ?? "custom"}
+            options={[
+              { label: LIVE_ONLY_LABEL, value: LIVE_ONLY_LABEL },
+              ...SCALES.map((s) => ({ label: s.label, value: s.label as string })),
+            ]}
+            onChange={(label) =>
+              label === LIVE_ONLY_LABEL
+                ? setView({ span: LIVE_ONLY_SPAN, end: null, liveOnly: true })
+                : zoomTo(SCALES.find((s) => s.label === label)!.ms)
+            }
           />
         </div>
       </div>
@@ -365,26 +389,25 @@ export default function ModulePage({ slug }: { slug: ModuleSlug }) {
         <section id="module-trend" className="glass-card p-5 lg:col-span-2 min-w-0">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
             <h2 className="section-title">
-              {series.slice(0, 3).map((s, i) => (i === 0 ? s.name : s.name.toLowerCase())).join(series.length > 2 ? ", " : " & ") || "Trend"}
-              {series.length > 3 ? ` +${series.length - 3}` : ""}
+              {series[0]?.name ?? "Trend"}
               <span className="text-muted-foreground font-semibold">
-                {" — "}{following ? (scale ? scale.text : `last ${spanText(view.span)}`) : windowText(windowStart, windowEnd)}
+                {" — "}{view.liveOnly ? "live, every second" : following ? (scale ? scale.text : `last ${spanText(view.span)}`) : windowText(windowStart, windowEnd)}
               </span>
             </h2>
             {metrics.length > 1 && (
               <div className="flex flex-wrap gap-1.5">
-                {metrics.map((metric) => {
-                  const on = sel.includes(metric.code);
-                  const idx = series.findIndex((s) => s.key === metric.code);
+                {metrics.map((metric, idx) => {
+                  const on = series[0]?.key === metric.code;
                   return (
                     <button
                       key={metric.id}
-                      onClick={() => setSelected(on ? sel.filter((c) => c !== metric.code) : [...sel, metric.code])}
+                      onClick={() => setSelected(metric.code)}
+                      aria-pressed={on}
                       className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold border transition-all ${
                         on ? "bg-card border-border text-foreground" : "border-transparent text-muted-foreground/70 hover:text-foreground"
                       }`}
                     >
-                      <span className="w-2 h-2 rounded-full" style={{ background: on && idx >= 0 ? seriesColor(palette, idx) : "rgb(var(--muted-foreground) / 0.4)" }} />
+                      <span className="w-2 h-2 rounded-full" style={{ background: on ? seriesColor(palette, idx) : "rgb(var(--muted-foreground) / 0.4)" }} />
                       {metric.name}
                     </button>
                   );
@@ -433,8 +456,9 @@ export default function ModulePage({ slug }: { slug: ModuleSlug }) {
             animate={!useLive}
             domain={[windowStart, windowEnd]}
             onZoom={(from, to) => showWindow(to - from, to)}
+            tickStep={view.liveOnly ? SEC : undefined}
             loading={statsLoading && !useLive && !chartData.length}
-            emptyText={useLive ? "Waiting for live OPC UA data…" : "No data in this time window"}
+            emptyText={useLive || view.liveOnly ? "Waiting for live OPC UA data…" : "No data in this time window"}
           />
         </section>
 
@@ -449,7 +473,7 @@ export default function ModulePage({ slug }: { slug: ModuleSlug }) {
             <>
               <h2 className="section-title mb-1">Range overview <span className="text-muted-foreground font-semibold">— {following && scale ? scale.label : spanText(view.span)}</span></h2>
               <p className="text-xs text-muted-foreground mb-5">Min–max band, average tick and latest value</p>
-              <RangeOverview data={chartData} series={series} />
+              <RangeOverview data={chartData} series={allSeries} />
             </>
           ) : isPredictive && healthRanked.length > 0 ? (
             <>
