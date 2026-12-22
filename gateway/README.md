@@ -63,6 +63,9 @@ What the gateway reads is managed in the web app. Every minute it downloads its 
 | `opcua.security_mode` | `None`, `Sign` or `SignAndEncrypt`. Use `None` together with policy `None`. |
 | `opcua.username` / `password` | Leave empty for anonymous access. Env: `OPCUA_USERNAME` / `OPCUA_PASSWORD`. |
 | `opcua.certificate_file` / `private_key_file` / `application_uri` | Needed when the policy isn't `None`; see below. |
+| `opcua.mode` | `poll` (default) reads every tag each poll interval. `subscribe` lets the server push changes (see below). |
+| `opcua.sampling_interval_ms` | `subscribe` only: how often the server samples each tag (default 1000). |
+| `opcua.deadband_type` / `deadband_value` | `subscribe` only: `none` (default), `absolute` (ignore changes smaller than the value, in the tag's unit) or `percent` (percent of the tag's EURange). Tags that don't accept the filter are monitored without it. |
 | `use_source_timestamp` | `true` uses the PLC's own timestamp; `false` (default) uses this PC's clock. |
 | `buffer_file`, `max_buffered_readings` | Where readings are kept while the internet is down. Default: 500,000 readings, oldest dropped first. |
 | `config_refresh_seconds` | How often the gateway reloads its tag list (default 60). |
@@ -81,6 +84,7 @@ If the policy and mode you chose aren't offered by the server, the error message
 ## How it behaves
 
 - **Reads** all tags every *poll interval* (default 5 s; change it on the Gateways page), batching up to 500 tags per request.
+- **Subscribe mode** (`"mode": "subscribe"`): the gateway creates one OPC UA subscription and the server reports only changed values. Changes are sent to the backend about once a second as live-only readings: they show on dashboards right away but aren't stored or buffered. Every poll interval the latest value of every tag is sent for storage, so storage works as in poll mode and tags that don't change stay fresh. If the subscription reports an error, the gateway reconnects and subscribes again. Use `-once` to check tags; it always reads them directly. Needs a backend that understands the `live` flag (older backends store every change).
 - **Lost OPC UA connection:** reconnects automatically, waiting 2 s and doubling up to 60 s between attempts.
 - **Internet or backend down:** readings are kept in memory and saved to `buffer_file` every 30 s. When the connection returns they're uploaded in order, so the Data Logs page has no gaps. Buffered readings don't flash up on live dashboards.
 - **Restart while offline:** the gateway restores its buffer and uses its last known tag list (`gateway-config-cache.json`), so it keeps reading.

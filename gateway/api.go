@@ -49,6 +49,7 @@ type Reading struct {
 	Value     float64   `json:"value"`
 	Ts        time.Time `json:"ts"`
 	Unit      string    `json:"unit,omitempty"`
+	Live      bool      `json:"live,omitempty"` // broadcast only, not stored (subscription changes)
 
 	seq uint64 // buffer position (not sent)
 }

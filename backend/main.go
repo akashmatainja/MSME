@@ -12,6 +12,7 @@ import (
 	"github.com/companyuser/backend/handlers"
 	"github.com/companyuser/backend/hub"
 	"github.com/companyuser/backend/middleware"
+	"github.com/companyuser/backend/queue"
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
 	"github.com/gofiber/fiber/v2/middleware/logger"
@@ -29,6 +30,12 @@ func main() {
 
 	// Limit-breach alert engine (evaluates readings from every ingest path)
 	alerts.Start()
+
+	// Reading queue (Redis stream when REDIS_URL is set): every ingest path
+	// publishes here; the workers store downsampled readings in machine_stats,
+	// run alerts and feed the WebSocket hub. See queue/queue.go.
+	queue.Init()
+	queue.StartWorkers()
 
 	// Hourly health-score history (machine_health_snapshots)
 	health.StartSnapshots()

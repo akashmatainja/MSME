@@ -45,6 +45,11 @@ type Hub struct {
 
 var GlobalHub *Hub
 
+// Snapshot, when set (queue.StartWorkers), returns the latest live values for
+// a machine ID or "all" as ready-to-send frames. They are sent when a socket
+// opens, so dashboards show values before the next reading arrives.
+var Snapshot func(machineID string) [][]byte
+
 func NewHub() *Hub {
 	return &Hub{
 		clients:    make(map[string]map[*wsClient]struct{}),
@@ -149,6 +154,16 @@ func ServeWS(c *websocket.Conn) {
 			}
 		}
 	}()
+
+	// Latest values first (registered already, so nothing newer is missed;
+	// live frames wait in client.send until the snapshot is written).
+	if Snapshot != nil {
+		for _, frame := range Snapshot(machineID) {
+			if err := c.WriteMessage(websocket.TextMessage, frame); err != nil {
+				return
+			}
+		}
+	}
 
 	// Write loop — sends buffered frames and keepalive pings.
 	ping := time.NewTicker(25 * time.Second)

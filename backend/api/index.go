@@ -7,6 +7,7 @@ import (
 	"github.com/companyuser/backend/database"
 	"github.com/companyuser/backend/handlers"
 	"github.com/companyuser/backend/middleware"
+	"github.com/companyuser/backend/queue"
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
 	"github.com/gofiber/fiber/v2/middleware/logger"
@@ -20,6 +21,9 @@ var app *fiber.App
 func init() {
 	config.Load()
 	database.Connect()
+	// Publish only: with REDIS_URL set, readings go to the Redis stream and the
+	// long-running server's workers store them and push them to WebSockets.
+	queue.Init()
 
 	app = fiber.New(fiber.Config{
 		ErrorHandler: func(c *fiber.Ctx, err error) error {

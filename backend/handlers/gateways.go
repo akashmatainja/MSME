@@ -5,15 +5,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
-	"sort"
 	"strings"
 	"time"
 
-	"github.com/companyuser/backend/alerts"
 	"github.com/companyuser/backend/database"
-	"github.com/companyuser/backend/hub"
 	"github.com/companyuser/backend/middleware"
 	"github.com/companyuser/backend/models"
+	"github.com/companyuser/backend/queue"
 	"github.com/gofiber/fiber/v2"
 	"github.com/google/uuid"
 	"github.com/gopcua/opcua/ua"
@@ -33,7 +31,6 @@ import (
 const (
 	gatewayOnlineWindow   = 90 * time.Second
 	gatewayMaxBatch       = 5000
-	gatewayLiveWindow     = 2 * time.Minute // older (buffered) readings are stored but not pushed to live sockets
 	gatewayMaxFutureSkew  = 5 * time.Minute
 	gatewayMaxStatusBytes = 16 * 1024
 )
@@ -498,6 +495,7 @@ func GatewayIngest(c *fiber.Ctx) error {
 			Value     float64   `json:"value"`
 			Ts        time.Time `json:"ts"`
 			Unit      string    `json:"unit"`
+			Live      bool      `json:"live"` // subscription change: broadcast only, not stored
 		} `json:"readings"`
 	}
 	if err := c.BodyParser(&req); err != nil {
@@ -513,8 +511,7 @@ func GatewayIngest(c *fiber.Ctx) error {
 	}
 
 	now := time.Now()
-	stats := make([]models.MachineStat, 0, len(req.Readings))
-	units := make(map[int]string, len(req.Readings))
+	readings := make([]queue.Reading, 0, len(req.Readings))
 	rejected := 0
 	for _, r := range req.Readings {
 		mid, perr := uuid.Parse(r.MachineID)
@@ -527,47 +524,22 @@ func GatewayIngest(c *fiber.Ctx) error {
 		if ts.IsZero() || ts.After(now.Add(gatewayMaxFutureSkew)) {
 			ts = now
 		}
-		units[len(stats)] = r.Unit
-		stats = append(stats, models.MachineStat{
-			ID:          uuid.New(),
-			CompanyID:   gw.CompanyID,
-			MachineID:   mid,
-			Ts:          ts,
-			MetricKey:   key,
-			MetricValue: r.Value,
-			Meta:        map[string]any{"unit": r.Unit, "source": "opcua_gateway", "gateway_id": gw.ID.String()},
+		// Gateway readings are stored unless marked live (value changes a
+		// subscribing gateway sends between its stored snapshots). Only recent
+		// ones go live (queue.LiveWindow), so a gateway replaying its offline
+		// buffer doesn't flash old values.
+		readings = append(readings, queue.Reading{
+			MachineID: mid, CompanyID: gw.CompanyID, MetricKey: key, Value: r.Value, Ts: ts,
+			Unit: r.Unit, Source: "opcua_real", Store: !r.Live,
+			Meta: map[string]any{"unit": r.Unit, "source": "opcua_gateway", "gateway_id": gw.ID.String()},
 		})
 	}
 
-	if len(stats) > 0 {
-		if err := database.DB.CreateInBatches(&stats, 1000).Error; err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": "failed to store readings"})
-		}
-
-		// Live view: only recent readings (a gateway replaying its offline
-		// buffer shouldn't flash old values on dashboards).
-		if hub.GlobalHub != nil {
-			byMachine := map[string][]hub.MetricPayload{}
-			for i, s := range stats {
-				if now.Sub(s.Ts) > gatewayLiveWindow {
-					continue
-				}
-				id := s.MachineID.String()
-				byMachine[id] = append(byMachine[id], hub.MetricPayload{
-					MachineID: id, CompanyID: gw.CompanyID.String(), MetricKey: s.MetricKey,
-					MetricValue: s.MetricValue, Timestamp: s.Ts, Unit: units[i], Source: "opcua_real",
-				})
-			}
-			for id, p := range byMachine {
-				hub.GlobalHub.Broadcast(id, p)
-			}
-		}
-
-		sort.SliceStable(stats, func(i, j int) bool { return stats[i].Ts.Before(stats[j].Ts) })
-		alerts.EvaluateStats(stats)
+	if err := queue.Publish(readings); err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": "failed to store readings"})
 	}
 
-	return c.JSON(fiber.Map{"accepted": len(stats), "rejected": rejected})
+	return c.JSON(fiber.Map{"accepted": len(readings), "rejected": rejected})
 }
 
 // POST /gateway/v1/status — free-form health report shown on the Gateways page.

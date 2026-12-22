@@ -3,9 +3,9 @@ package main
 // Demo data simulator — generates realistic, slowly changing values for every
 // machine's module metrics while the OPC UA edge gateway (gateway/) is not in use.
 //
-//   every 1 s   new values → hub.GlobalHub.Broadcast (live dashboards)
-//   every 1 min one sample per metric is written to machine_stats (charts,
-//               Data Logs, health score) and checked by alerts.Evaluate
+//   every 1 s   new values → queue.Publish (Redis stream → live dashboards)
+//   every 1 min those values are marked Store: written to machine_stats (charts,
+//               Data Logs, health score) and checked by the alert engine
 //   every 5 min the machine list is reloaded, so new machines/metrics appear without a restart
 //
 // Enabled by SIMULATOR_ENABLED (default true). Machines assigned to a gateway
@@ -18,13 +18,11 @@ import (
 	"math"
 	"math/rand"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/companyuser/backend/alerts"
 	"github.com/companyuser/backend/database"
-	"github.com/companyuser/backend/hub"
 	"github.com/companyuser/backend/models"
+	"github.com/companyuser/backend/queue"
 	"github.com/google/uuid"
 )
 
@@ -79,12 +77,6 @@ type simState struct {
 	phase     map[string]float64    // metricKey → drift phase, so machines don't move in lockstep
 	metrics   []models.ModuleMetric // active module metrics (deduplicated by code)
 }
-
-// DB write buffer — flushed every minute.
-var (
-	dbBuf   []models.MachineStat
-	dbBufMu sync.Mutex
-)
 
 // StartOPCUASimulator starts the demo data generator. Call once from main()
 // after the hub is running.
@@ -193,15 +185,13 @@ func simulationLoop() {
 			continue
 		case <-store.C:
 			storeDue = true
-			flushToDB() // writes the samples buffered on the previous minute
 			continue
 		case <-live.C:
 		}
 
 		now := time.Now().UTC()
-		var toStore []models.MachineStat
+		var readings []queue.Reading
 		for _, st := range states {
-			payloads := make([]hub.MetricPayload, 0, len(st.metrics))
 			for _, metric := range st.metrics {
 				key := strings.ToLower(metric.Code)
 				if isRealMetric(st.machineID, key) {
@@ -215,69 +205,18 @@ func simulationLoop() {
 				if metric.Unit != "" {
 					unit = metric.Unit
 				}
-				payloads = append(payloads, hub.MetricPayload{
-					MachineID:   st.machineID.String(),
-					CompanyID:   st.companyID.String(),
-					MetricKey:   key,
-					MetricValue: v,
-					Timestamp:   now,
-					Unit:        unit,
-					Source:      "opcua_sim",
+				// Store: one sample per minute goes to machine_stats; alerts follow
+				// the stored samples, so a value hovering at a limit doesn't
+				// open/close an alert every second.
+				readings = append(readings, queue.Reading{
+					MachineID: st.machineID, CompanyID: st.companyID, MetricKey: key,
+					Value: v, Ts: now, Unit: unit, Source: "opcua_sim", Store: storeDue,
 				})
-				if storeDue {
-					// Alerts follow the stored samples (once a minute), so a value
-					// hovering at a limit doesn't open/close an alert every second.
-					alerts.Evaluate(alerts.Reading{MachineID: st.machineID, MetricKey: key, Value: v, Ts: now})
-					toStore = append(toStore, models.MachineStat{
-						ID:          uuid.New(),
-						CompanyID:   st.companyID,
-						MachineID:   st.machineID,
-						Ts:          now,
-						MetricKey:   key,
-						MetricValue: v,
-						Meta:        map[string]any{"unit": unit, "source": "opcua_sim"},
-					})
-				}
-			}
-			if len(payloads) > 0 {
-				hub.GlobalHub.Broadcast(st.machineID.String(), payloads)
 			}
 		}
-		if storeDue {
-			storeDue = false
-			dbBufMu.Lock()
-			dbBuf = append(dbBuf, toStore...)
-			dbBufMu.Unlock()
+		storeDue = false
+		if err := queue.Publish(readings); err != nil {
+			log.Printf("[SIM] store failed: %v", err)
 		}
-	}
-}
-
-// flushToDB batch-inserts the accumulated buffer then clears it.
-func flushToDB() {
-	dbBufMu.Lock()
-	if len(dbBuf) == 0 {
-		dbBufMu.Unlock()
-		return
-	}
-	batch := dbBuf
-	dbBuf = nil
-	dbBufMu.Unlock()
-
-	const chunkSize = 500
-	total := 0
-	for i := 0; i < len(batch); i += chunkSize {
-		end := i + chunkSize
-		if end > len(batch) {
-			end = len(batch)
-		}
-		chunk := batch[i:end]
-		if err := database.DB.Create(&chunk).Error; err != nil {
-			log.Printf("[SIM] DB flush error: %v", err)
-		} else {
-			total += end - i
-		}
-	}
-	if total < len(batch) {
-		log.Printf("[SIM] stored %d of %d stats", total, len(batch))
 	}
 }

@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 const (
 	pushBatch      = 2000
@@ -186,13 +186,14 @@ type stats struct {
 	lastPushErr  string
 	sentTotal    atomic.Int64
 	rejectedTot  atomic.Int64
+	liveSent     atomic.Int64
 	opcConnected bool
 	opcError     string
 	problems     []NodeProblem
 }
 
 func run(ctx context.Context, cfg *Config, api *API) {
-	log.Printf("fsid-gateway %s starting; backend %s, OPC UA %s", version, cfg.APIURL, cfg.OPCUA.Endpoint)
+	log.Printf("fsid-gateway %s starting; backend %s, OPC UA %s (%s mode)", version, cfg.APIURL, cfg.OPCUA.Endpoint, cfg.OPCUA.Mode)
 
 	buf := newBuffer(cfg.BufferFile, cfg.MaxBufferedReadings)
 	if n, err := buf.Load(); err != nil {
@@ -203,16 +204,27 @@ func run(ctx context.Context, cfg *Config, api *API) {
 
 	st := &stats{}
 	reader := newReader(cfg.OPCUA, cfg.UseSourceTimestamp)
+	var sub *Subscriber
+	if cfg.OPCUA.subscribe() {
+		sub = newSubscriber(reader, cfg.OPCUA)
+	}
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); uploader(ctx, api, buf, st) }()
 	go func() { defer wg.Done(); statusReporter(ctx, cfg, api, buf, st) }()
+	if sub != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); liveSender(ctx, api, sub, st) }()
+	}
 
-	poller(ctx, cfg, api, reader, buf, st)
+	poller(ctx, cfg, api, reader, sub, buf, st)
 
 	// Shutdown: one last upload attempt, then persist whatever is left.
 	wg.Wait()
+	if sub != nil {
+		sub.Stop()
+	}
 	reader.Close()
 	fctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	flush(fctx, api, buf, st)
@@ -269,8 +281,9 @@ func loadConfigCache(file string) *RemoteConfig {
 	return &rc
 }
 
-// poller fetches the config on a schedule and reads the OPC UA nodes every poll interval.
-func poller(ctx context.Context, cfg *Config, api *API, reader *Reader, buf *Buffer, st *stats) {
+// poller fetches the config on a schedule and, every poll interval, reads the
+// OPC UA nodes (poll mode) or takes the subscription's latest values (sub != nil).
+func poller(ctx context.Context, cfg *Config, api *API, reader *Reader, sub *Subscriber, buf *Buffer, st *stats) {
 	cacheFile := cfg.resolve("gateway-config-cache.json")
 	rc := fetchConfig(ctx, api, st, cacheFile)
 	nextConfig := time.Now().Add(time.Duration(cfg.ConfigRefreshSeconds) * time.Second)
@@ -318,8 +331,18 @@ func poller(ctx context.Context, cfg *Config, api *API, reader *Reader, buf *Buf
 			}
 		}
 
+		if sub != nil && (rc == nil || rc.nodeCount() == 0) {
+			sub.Stop()
+		}
 		if rc != nil && rc.nodeCount() > 0 {
-			readings, ok, bad, err := reader.ReadAll(ctx, rc.Machines)
+			var readings []Reading
+			var ok, bad int
+			var err error
+			if sub != nil {
+				readings, ok, bad, err = sub.Tick(ctx, rc.Machines)
+			} else {
+				readings, ok, bad, err = reader.ReadAll(ctx, rc.Machines)
+			}
 			buf.Add(readings)
 			st.mu.Lock()
 			st.lastPollAt = started
@@ -432,6 +455,8 @@ func statusReporter(ctx context.Context, cfg *Config, api *API, buf *Buffer, st 
 			}
 			report := map[string]any{
 				"agent_version":    version,
+				"acquisition_mode": cfg.OPCUA.Mode,
+				"live_sent":        st.liveSent.Load(),
 				"hostname":         host,
 				"opcua_endpoint":   cfg.OPCUA.Endpoint,
 				"security_policy":  cfg.OPCUA.SecurityPolicy,

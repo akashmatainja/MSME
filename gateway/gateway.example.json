@@ -9,7 +9,11 @@
     "password": "",
     "certificate_file": "",
     "private_key_file": "",
-    "application_uri": ""
+    "application_uri": "",
+    "mode": "poll",
+    "sampling_interval_ms": 1000,
+    "deadband_type": "none",
+    "deadband_value": 0
   },
   "use_source_timestamp": false,
   "buffer_file": "gateway-buffer.jsonl",

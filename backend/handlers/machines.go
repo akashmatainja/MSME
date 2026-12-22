@@ -1,15 +1,14 @@
 package handlers
 
 import (
-	"github.com/companyuser/backend/alerts"
 	"log"
 	"strings"
 	"time"
 
 	"github.com/companyuser/backend/database"
-	"github.com/companyuser/backend/hub"
 	"github.com/companyuser/backend/middleware"
 	"github.com/companyuser/backend/models"
+	"github.com/companyuser/backend/queue"
 	"github.com/gofiber/fiber/v2"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -564,10 +563,15 @@ func IngestMachineStat(c *fiber.Ctx) error {
 		MetricValue: req.MetricValue,
 		Meta:        req.Meta,
 	}
-	if err := database.DB.Create(&stat).Error; err != nil {
+	// Queued: stored in machine_stats (and alerts evaluated) by the queue worker.
+	unit, _ := req.Meta["unit"].(string)
+	source, _ := req.Meta["source"].(string)
+	if err := queue.Publish([]queue.Reading{{
+		ID: stat.ID, MachineID: id, CompanyID: auth.CompanyID, MetricKey: stat.MetricKey,
+		Value: stat.MetricValue, Ts: ts, Unit: unit, Source: source, Meta: req.Meta, Store: true,
+	}}); err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
-	alerts.EvaluateStats([]models.MachineStat{stat})
 	return c.Status(201).JSON(stat)
 }
 
@@ -626,50 +630,18 @@ func IngestOPCUAData(c *fiber.Ctx) error {
 		return c.Status(404).JSON(fiber.Map{"error": "machine not found"})
 	}
 
-	// Store metrics in database
-	stats := make([]models.MachineStat, 0, len(metrics))
+	// Queue every metric: stored in machine_stats, evaluated for alerts and
+	// pushed to live sockets by the queue (see queue/queue.go).
+	readings := make([]queue.Reading, 0, len(metrics))
 	for _, m := range metrics {
-		ts := m.Timestamp
-		if ts.IsZero() {
-			ts = time.Now()
-		}
-
-		stat := models.MachineStat{
-			ID:          uuid.New(),
-			CompanyID:   companyID,
-			MachineID:   machineID,
-			Ts:          ts,
-			MetricKey:   m.MetricKey,
-			MetricValue: m.MetricValue,
-			Meta:        map[string]interface{}{"unit": m.Unit, "source": m.Source},
-		}
-		stats = append(stats, stat)
-	}
-
-	if err := database.DB.Create(&stats).Error; err != nil {
-		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
-	}
-	alerts.EvaluateStats(stats)
-
-	// Broadcast to WebSocket hub for real-time updates
-	payloads := make([]hub.MetricPayload, 0, len(metrics))
-	for _, m := range metrics {
-		ts := m.Timestamp
-		if ts.IsZero() {
-			ts = time.Now()
-		}
-		payloads = append(payloads, hub.MetricPayload{
-			MachineID:   machineIDStr,
-			CompanyID:   companyIDStr,
-			MetricKey:   m.MetricKey,
-			MetricValue: m.MetricValue,
-			Timestamp:   ts,
-			Unit:        m.Unit,
-			Source:      m.Source,
+		readings = append(readings, queue.Reading{
+			MachineID: machineID, CompanyID: companyID, MetricKey: m.MetricKey,
+			Value: m.MetricValue, Ts: m.Timestamp, Unit: m.Unit, Source: m.Source, Store: true,
+			Meta: map[string]any{"unit": m.Unit, "source": m.Source},
 		})
 	}
-	if hub.GlobalHub != nil {
-		hub.GlobalHub.Broadcast(machineIDStr, payloads)
+	if err := queue.Publish(readings); err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 
 	return c.Status(200).JSON(fiber.Map{

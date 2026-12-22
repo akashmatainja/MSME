@@ -19,7 +19,16 @@ type OPCUAConfig struct {
 	CertificateFile string `json:"certificate_file"` // client certificate (.pem or .der), required unless policy is None
 	PrivateKeyFile  string `json:"private_key_file"` // RSA key (.pem or .der)
 	ApplicationURI  string `json:"application_uri"`  // must match the certificate; -gen-cert sets it
+
+	// How values are acquired. "poll" (default) reads every node each poll
+	// interval; "subscribe" lets the server push changes (see subscribe.go).
+	Mode               string  `json:"mode"`
+	SamplingIntervalMs int     `json:"sampling_interval_ms"` // subscribe: how often the server samples each node (default 1000)
+	DeadbandType       string  `json:"deadband_type"`        // subscribe: none (default) | absolute | percent (of the node's EURange)
+	DeadbandValue      float64 `json:"deadband_value"`       // subscribe: ignore changes smaller than this
 }
+
+func (o OPCUAConfig) subscribe() bool { return o.Mode == "subscribe" }
 
 type Config struct {
 	APIURL               string      `json:"api_url"` // https://your-backend.up.railway.app
@@ -72,6 +81,17 @@ func loadConfig(path string) (*Config, error) {
 			cfg.OPCUA.SecurityMode = "SignAndEncrypt"
 		}
 	}
+	cfg.OPCUA.Mode = strings.ToLower(strings.TrimSpace(cfg.OPCUA.Mode))
+	if cfg.OPCUA.Mode == "" {
+		cfg.OPCUA.Mode = "poll"
+	}
+	if cfg.OPCUA.SamplingIntervalMs <= 0 {
+		cfg.OPCUA.SamplingIntervalMs = 1000
+	}
+	cfg.OPCUA.DeadbandType = strings.ToLower(strings.TrimSpace(cfg.OPCUA.DeadbandType))
+	if cfg.OPCUA.DeadbandType == "" {
+		cfg.OPCUA.DeadbandType = "none"
+	}
 	cfg.BufferFile = cfg.resolve(cfg.BufferFile)
 	cfg.LogFile = cfg.resolve(cfg.LogFile)
 	cfg.OPCUA.CertificateFile = cfg.resolve(cfg.OPCUA.CertificateFile)
@@ -93,6 +113,22 @@ func (c *Config) validate() error {
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("missing config: %s", strings.Join(missing, ", "))
+	}
+	switch c.OPCUA.Mode {
+	case "poll", "subscribe":
+	default:
+		return fmt.Errorf("invalid opcua.mode %q (use poll or subscribe)", c.OPCUA.Mode)
+	}
+	switch c.OPCUA.DeadbandType {
+	case "none", "absolute", "percent":
+	default:
+		return fmt.Errorf("invalid opcua.deadband_type %q (use none, absolute or percent)", c.OPCUA.DeadbandType)
+	}
+	if c.OPCUA.DeadbandValue < 0 || (c.OPCUA.DeadbandType == "percent" && c.OPCUA.DeadbandValue > 100) {
+		return fmt.Errorf("invalid opcua.deadband_value %g", c.OPCUA.DeadbandValue)
+	}
+	if c.OPCUA.SamplingIntervalMs < 50 {
+		return fmt.Errorf("opcua.sampling_interval_ms must be at least 50")
 	}
 	local := strings.HasPrefix(c.APIURL, "http://localhost") || strings.HasPrefix(c.APIURL, "http://127.0.0.1")
 	if !strings.HasPrefix(c.APIURL, "https://") && !local {

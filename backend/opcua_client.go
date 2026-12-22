@@ -12,9 +12,13 @@ package main
 // Metrics read here are skipped by the simulator; the machine's other metrics
 // stay simulated.
 //
-//   every 1 s   read all nodes → hub broadcast (live dashboards)
-//   every 10 s  store a sample per metric in machine_stats + alerts.Evaluate
+//   every 1 s   read all nodes → queue.Publish (live dashboards)
+//   every 10 s  those readings are marked Store: machine_stats + alert engine
 //   every 60 s  reload machines/metrics (changes apply without a restart)
+//
+// With OPCUA_MODE=subscribe the 1 s reads are replaced by an OPC UA
+// subscription (opcua_subscribe.go): only changed values are published live,
+// and the latest values are still stored every 10 s.
 
 import (
 	"context"
@@ -25,11 +29,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/companyuser/backend/alerts"
 	"github.com/companyuser/backend/config"
 	"github.com/companyuser/backend/database"
-	"github.com/companyuser/backend/hub"
 	"github.com/companyuser/backend/models"
+	"github.com/companyuser/backend/queue"
 	"github.com/google/uuid"
 	"github.com/gopcua/opcua"
 	"github.com/gopcua/opcua/ua"
@@ -263,8 +266,15 @@ func opcuaLoop() {
 		retryAt    time.Time
 		lastErr    string
 	)
+	var subs *opcSub
+	if config.Cfg.OPCUAMode == "subscribe" {
+		subs = newOPCSub()
+	}
 
 	disconnect := func(err error) {
+		if subs != nil {
+			subs.reset(false) // the session goes away with the client
+		}
 		if client != nil {
 			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			_ = client.Close(cctx)
@@ -298,6 +308,9 @@ func opcuaLoop() {
 			nextReload = now.Add(opcReloadInterval)
 		}
 		if len(targets) == 0 {
+			if subs != nil && subs.sub != nil {
+				subs.reset(true)
+			}
 			continue
 		}
 
@@ -315,10 +328,38 @@ func opcuaLoop() {
 				continue
 			}
 			client, failures, lastErr = c, 0, ""
-			log.Printf("[OPCUA] connected to %s", config.Cfg.OPCUAEndpoint)
+			log.Printf("[OPCUA] connected to %s (%s mode)", config.Cfg.OPCUAEndpoint, config.Cfg.OPCUAMode)
 		}
 
-		req := &ua.ReadRequest{TimestampsToReturn: ua.TimestampsToReturnNeither, NodesToRead: make([]*ua.ReadValueID, len(targets))}
+		if subs != nil {
+			if err := subs.takeBroken(); err != nil {
+				disconnect(fmt.Errorf("subscription: %w", err))
+				continue
+			}
+			if err := subs.ensure(ctx, client, targets); err != nil {
+				disconnect(err)
+				continue
+			}
+			var readings []queue.Reading
+			if now.After(nextStore) {
+				nextStore = now.Add(opcStoreInterval)
+				if err := checkOPCSession(ctx, client); err != nil {
+					disconnect(fmt.Errorf("session check failed: %w", err))
+					continue
+				}
+				readings = subs.snapshot(now.UTC())
+			} else {
+				readings = subs.live()
+			}
+			if len(readings) > 0 {
+				if err := queue.Publish(readings); err != nil {
+					log.Printf("[OPCUA] store failed: %v", err)
+				}
+			}
+			continue
+		}
+
+		req :=&ua.ReadRequest{TimestampsToReturn: ua.TimestampsToReturnNeither, NodesToRead: make([]*ua.ReadValueID, len(targets))}
 		for i, t := range targets {
 			req.NodesToRead[i] = &ua.ReadValueID{NodeID: t.nodeID, AttributeID: ua.AttributeIDValue}
 		}
@@ -338,8 +379,7 @@ func opcuaLoop() {
 			nextStore = now.Add(opcStoreInterval)
 		}
 		ts := now.UTC()
-		byMachine := map[uuid.UUID][]hub.MetricPayload{}
-		var stats []models.MachineStat
+		var readings []queue.Reading
 		for i, dv := range resp.Results {
 			t := targets[i]
 			if dv == nil || dv.Status != ua.StatusOK || dv.Value == nil {
@@ -349,27 +389,14 @@ func opcuaLoop() {
 			if !ok {
 				continue
 			}
-			byMachine[t.machineID] = append(byMachine[t.machineID], hub.MetricPayload{
-				MachineID: t.machineID.String(), CompanyID: t.companyID.String(), MetricKey: t.metricKey,
-				MetricValue: v, Timestamp: ts, Unit: t.unit, Source: "opcua_real",
+			readings = append(readings, queue.Reading{
+				MachineID: t.machineID, CompanyID: t.companyID, MetricKey: t.metricKey,
+				Value: v, Ts: ts, Unit: t.unit, Source: "opcua_real", Store: store,
+				Meta: map[string]any{"unit": t.unit, "source": "opcua_real", "node_id": t.nodeStr},
 			})
-			if store {
-				stats = append(stats, models.MachineStat{
-					ID: uuid.New(), CompanyID: t.companyID, MachineID: t.machineID, Ts: ts,
-					MetricKey: t.metricKey, MetricValue: v,
-					Meta: map[string]any{"unit": t.unit, "source": "opcua_real", "node_id": t.nodeStr},
-				})
-			}
 		}
-		for id, p := range byMachine {
-			hub.GlobalHub.Broadcast(id.String(), p)
-		}
-		if len(stats) > 0 {
-			if err := database.DB.Create(&stats).Error; err != nil {
-				log.Printf("[OPCUA] store failed: %v", err)
-			} else {
-				alerts.EvaluateStats(stats)
-			}
+		if err := queue.Publish(readings); err != nil {
+			log.Printf("[OPCUA] store failed: %v", err)
 		}
 	}
 }

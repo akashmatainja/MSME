@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -38,9 +39,23 @@ type Config struct {
 	// Machine codes (comma-separated) read from OPCUAEndpoint by the built-in
 	// demo client (opcua_client.go). Empty = client idle.
 	OPCUADemoMachines string
+	// OPCUAMode is "poll" (read every node each second) or "subscribe" (the
+	// server pushes changes; see opcua_client.go).
+	OPCUAMode string
+	// OPCUASamplingMs is how often the server samples each node in subscribe mode.
+	OPCUASamplingMs int
+	// OPCUADeadband ignores changes smaller than this (absolute, in the node's
+	// unit) in subscribe mode. 0 = report every change.
+	OPCUADeadband float64
 
 	// Demo data simulator (simulator.go). On until the OPC UA gateway goes live.
 	SimulatorEnabled bool
+
+	// RedisURL (redis:// or rediss://) enables the reading queue (queue/). Empty =
+	// readings are stored and broadcast in-process, as before.
+	RedisURL string
+	// RedisRetention is how long every reading stays in the Redis stream.
+	RedisRetention time.Duration
 }
 
 var Cfg Config
@@ -66,8 +81,29 @@ func Load() {
 		OPCUADemoMachines: getOr("OPCUA_DEMO_MACHINES", ""),
 		OPCUAUsername:     getOr("OPCUA_USERNAME", ""),
 		OPCUAPassword:     getOr("OPCUA_PASSWORD", ""),
+		OPCUAMode:         strings.ToLower(getOr("OPCUA_MODE", "poll")),
+		OPCUASamplingMs:   getInt("OPCUA_SAMPLING_MS", 1000),
 
 		SimulatorEnabled: getOr("SIMULATOR_ENABLED", "true") != "false",
+
+		RedisURL: strings.Trim(strings.TrimSpace(os.Getenv("REDIS_URL")), `"'`),
+	}
+
+	retention, err := time.ParseDuration(getOr("REDIS_STREAM_RETENTION", "1h"))
+	if err != nil || retention < time.Minute {
+		log.Fatal("REDIS_STREAM_RETENTION must be a duration of at least 1m (e.g. 1h, 24h)")
+	}
+	Cfg.RedisRetention = retention
+
+	if Cfg.OPCUAMode != "poll" && Cfg.OPCUAMode != "subscribe" {
+		log.Fatal("OPCUA_MODE must be poll or subscribe")
+	}
+	if v := os.Getenv("OPCUA_DEADBAND"); v != "" {
+		d, err := strconv.ParseFloat(v, 64)
+		if err != nil || d < 0 {
+			log.Fatal("OPCUA_DEADBAND must be a number ≥ 0")
+		}
+		Cfg.OPCUADeadband = d
 	}
 
 	// Hosting dashboards often keep the quotes pasted around a value. pgx does not

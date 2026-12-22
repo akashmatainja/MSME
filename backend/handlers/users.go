@@ -35,7 +35,11 @@ func GetMe(c *fiber.Ctx) error {
 
 	// Find current user in database with relationships
 	var user models.CompanyUser
-	if err := database.DB.Preload("UserRoles.Role.RolePermissions.Permission").First(&user, "auth_user_id = ?", auth.AuthUserID).Error; err != nil {
+	// MachineAssignments drive which machines (and therefore which module
+	// pages) the frontend shows to users without stats.read_all.
+	if err := database.DB.Preload("UserRoles.Role.RolePermissions.Permission").
+		Preload("MachineAssignments").
+		First(&user, "auth_user_id = ?", auth.AuthUserID).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "User not found"})
 	}
 

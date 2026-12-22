@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"github.com/companyuser/backend/alerts"
 	"math"
 	"math/rand"
 	"strconv"
@@ -11,6 +10,7 @@ import (
 	"github.com/companyuser/backend/database"
 	"github.com/companyuser/backend/middleware"
 	"github.com/companyuser/backend/models"
+	"github.com/companyuser/backend/queue"
 	"github.com/gofiber/fiber/v2"
 	"github.com/google/uuid"
 )
@@ -121,19 +121,14 @@ func Simulate(c *fiber.Ctx) error {
 		value := base + math.Sin(float64(i)*0.1)*base*0.05 + (rand.Float64()-0.5)*base*0.03
 		value = math.Round(value*1000) / 1000
 
-		stat := models.MachineStat{
-			ID:          uuid.New(),
-			CompanyID:   auth.CompanyID,
-			MachineID:   machineID,
-			Ts:          time.Now(),
-			MetricKey:   metricKey,
-			MetricValue: value,
-			Meta:        map[string]any{"unit": metric.Unit, "simulated": true, "module_id": metric.ModuleID, "metric_id": metric.ID},
+		err := queue.Publish([]queue.Reading{{
+			MachineID: machineID, CompanyID: auth.CompanyID, MetricKey: metricKey, Value: value,
+			Ts: time.Now().UTC(), Unit: metric.Unit, Source: "dev_simulate", Store: true,
+			Meta: map[string]any{"unit": metric.Unit, "simulated": true, "module_id": metric.ModuleID, "metric_id": metric.ID},
+		}})
+		if err == nil {
+			inserted++
 		}
-		if database.DB.Create(&stat).Error == nil {
-			alerts.EvaluateStats([]models.MachineStat{stat})
-		}
-		inserted++
 		time.Sleep(interval)
 	}
 
