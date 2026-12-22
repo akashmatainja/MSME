@@ -55,6 +55,12 @@ const (
 	blockFor     = 5 * time.Second
 	retryBackoff = 5 * time.Second
 	opTimeout    = 5 * time.Second
+
+	// Entries delivered to a consumer but not acknowledged for claimIdle belong
+	// to a server that is gone (each deploy usually gets a new hostname, hence a
+	// new consumer name); the running db-writer takes them over.
+	claimIdle  = time.Minute
+	claimEvery = time.Minute
 )
 
 // Reading is one metric value. Store marks the readings that go to
@@ -248,7 +254,8 @@ func decode(m redis.XMessage) ([]Reading, error) {
 
 // dbWriterLoop stores queued readings. Entries are acknowledged only after
 // they are stored, so a crash or a database outage replays them from the
-// consumer's pending list.
+// consumer's pending list. Entries left pending by a previous server are
+// claimed by claimAbandoned.
 func dbWriterLoop() {
 	ctx := context.Background()
 	consumer, _ := os.Hostname()
@@ -266,7 +273,20 @@ func dbWriterLoop() {
 	ensureGroup()
 
 	pending := true // drain this consumer's unacknowledged entries first
+	var lastClaim time.Time
 	for {
+		if time.Since(lastClaim) >= claimEvery {
+			lastClaim = time.Now()
+			n, err := claimAbandoned(ctx, consumer)
+			if err != nil && !strings.Contains(err.Error(), "NOGROUP") {
+				log.Printf("[QUEUE] claim abandoned entries: %v", err)
+			}
+			if n > 0 {
+				log.Printf("[QUEUE] took over %d unfinished entries from a previous server", n)
+				pending = true // they are now in our pending list
+			}
+		}
+
 		args := &redis.XReadGroupArgs{Group: dbGroup, Consumer: consumer, Count: readBatch, Block: blockFor, Streams: []string{streamKey, ">"}}
 		if pending {
 			args.Streams[1] = "0"
@@ -319,6 +339,26 @@ func dbWriterLoop() {
 		if err := rdb.XAck(ctx, streamKey, dbGroup, ids...).Err(); err != nil {
 			log.Printf("[QUEUE] ack: %v", err) // entries are redelivered; inserts are idempotent
 		}
+	}
+}
+
+// claimAbandoned moves entries that have been pending for claimIdle to this
+// consumer's pending list and returns how many it moved. Needs Redis 6.2+.
+func claimAbandoned(ctx context.Context, consumer string) (int, error) {
+	total := 0
+	start := "0-0"
+	for {
+		cctx, cancel := context.WithTimeout(ctx, opTimeout)
+		ids, next, err := rdb.XAutoClaimJustID(cctx, &redis.XAutoClaimArgs{
+			Stream: streamKey, Group: dbGroup, Consumer: consumer,
+			MinIdle: claimIdle, Start: start, Count: readBatch,
+		}).Result()
+		cancel()
+		total += len(ids)
+		if err != nil || next == "0-0" || next == "" {
+			return total, err
+		}
+		start = next
 	}
 }
 
